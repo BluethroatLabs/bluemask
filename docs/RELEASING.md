@@ -57,3 +57,18 @@ headers. A local test is not evidence about bytes modified by a hosting platform
 
 Tag the reviewed commit and attach the built files to a release when publication
 is approved. The current manifest is unsigned; do not label it a signature.
+
+## Automation
+
+Dependabot opens dependency pull requests daily. The CI workflow merges one after
+its format, lint, and test jobs pass for that commit. Branch protection still
+applies: when `main` requires a review, the pull request is queued with GitHub
+auto-merge and merges once the review is given.
+
+A scheduled CI run checks `main` once a day. If `main` has commits since the
+highest `vMAJOR.MINOR.PATCH` tag and the checks pass, it increments the patch
+number and publishes a GitHub prerelease with the offline edition, both archives,
+`manifest.json`, and `SHA256SUMS` attached. A day with no new commits publishes
+nothing. These tags are created by the workflow, are unsigned, and do not start a
+production deployment. They are not evidence of the device checks or review
+above; production still deploys only from a tag pushed by a maintainer.

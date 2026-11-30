@@ -92,7 +92,8 @@ deployments and the BlueMask storage account. The workflow explicitly sets
 `DEPLOY_FRONT_DOOR=false` so the existing shared edge remains unchanged.
 
 Pushing any Git tag runs formatting, lint, and tests before the
-`production` deployment. Configure required reviewers on the GitHub
+`production` deployment. Tags created by the daily prerelease job do not start
+this deployment. Configure required reviewers on the GitHub
 `production` environment if deployments need manual approval.
 
 See [Releasing](RELEASING.md) for the artifact inventory, device checks, and the

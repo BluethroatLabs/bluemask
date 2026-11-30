@@ -5,6 +5,9 @@ on:
     branches: [main]
     tags: ['**']
   pull_request:
+  schedule:
+    # Daily run on main; the release job publishes only when main has new commits.
+    - cron: '17 4 * * *'
   workflow_dispatch:
 
 permissions:
@@ -15,6 +18,29 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # A Dependabot pull request may only be queued to merge by the run that tested
+  # its current commit, so every new run first withdraws any earlier queueing.
+  dependabot-hold:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Withdraw auto-merge until this commit passes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          set -euo pipefail
+          if [[ "$(gh pr view "$PR_URL" --json autoMergeRequest --jq '.autoMergeRequest != null')" == "true" ]]; then
+            gh pr merge --disable-auto "$PR_URL"
+          fi
+
   format:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -105,6 +131,97 @@ jobs:
           fi
           node scripts/verify.mjs
           node scripts/interactions.mjs
+
+  # Runs only after format, lint, and test succeeded for this exact commit.
+  # Branch protection still applies: if main requires a review, the pull request
+  # is queued with GitHub auto-merge and merges once that review is given.
+  dependabot-merge:
+    needs: [dependabot-hold, test]
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Merge the tested commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if gh pr merge --merge --match-head-commit "$HEAD_SHA" "$PR_URL"; then
+            exit 0
+          fi
+          echo "Direct merge was refused; queueing with auto-merge instead." >&2
+          gh pr merge --auto --merge --match-head-commit "$HEAD_SHA" "$PR_URL"
+
+  # Daily prerelease from main. The tag is created with the workflow token, which
+  # does not start another workflow run, so this never deploys to production.
+  release:
+    needs: test
+    if: github.event_name == 'schedule' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Choose the next version
+        id: version
+        run: |
+          set -euo pipefail
+          last="$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)"
+          if [[ -z "$last" ]]; then
+            echo "No vMAJOR.MINOR.PATCH tag exists; a first version must be tagged by hand." >&2
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$last" HEAD; then
+            echo "$last is not part of main's history; refusing to guess the next version." >&2
+            exit 1
+          fi
+          if [[ "$(git rev-list --count "$last..HEAD")" -eq 0 ]]; then
+            echo "Nothing new on main since $last; no release today."
+            exit 0
+          fi
+          IFS=. read -r major minor patch <<< "${last#v}"
+          echo "last=$last" >> "$GITHUB_OUTPUT"
+          echo "next=v$major.$minor.$((patch + 1))" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        if: steps.version.outputs.next != ''
+        with:
+          python-version: '3.14'
+      - name: Build release artifacts
+        if: steps.version.outputs.next != ''
+        run: python3 scripts/check_build.py
+      - name: Publish prerelease
+        if: steps.version.outputs.next != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LAST: ${{ steps.version.outputs.last }}
+          NEXT: ${{ steps.version.outputs.next }}
+        run: |
+          set -euo pipefail
+          gh release create "$NEXT" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "$NEXT" \
+            --prerelease \
+            --generate-notes \
+            --notes-start-tag "$LAST" \
+            --notes "Automated daily prerelease of main after the format, lint, and test jobs passed. It is not deployed to production, and the manifest and tag are unsigned. See docs/RELEASING.md." \
+            dist/BlueMask.html \
+            dist/bluemask-source.zip \
+            dist/bluemask-model-evidence.zip \
+            dist/manifest.json \
+            dist/SHA256SUMS
 
   deploy:
     needs: test
